@@ -1,0 +1,101 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ProviderType {
+  PAYSTACK
+  STRIPE
+  GENERIC_HMAC
+}
+
+enum MonitorEnvironment {
+  STAGING
+  PRODUCTION
+}
+
+enum HealthStatus {
+  HEALTHY      // All vectors passed
+  VULNERABLE   // Passed HTTP checks but failed cryptographic or idempotency assertions
+  DEGRADED     // Latency > 2500ms (gateway timeout risk)
+  DOWN         // Endpoint unreachable or returning 500s
+}
+
+enum PlanTier {
+  FREE         // 1 Staging monitor, weekly manual runs
+  PRO          // 5 monitors, daily automated fuzzing, Slack alerts ($49/mo)
+  AGENCY       // Unlimited monitors, audit export engine ($149/mo)
+}
+
+model Organization {
+  id           String        @id @default(cuid())
+  name         String
+  slug         String        @unique
+  plan         PlanTier      @default(FREE)
+  stripeCustId String?       @unique
+  monitors     Monitor[]
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([slug])
+}
+
+model Monitor {
+  id               String             @id @default(cuid())
+  orgId            String
+  organization     Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  name             String             // e.g. "Production Paystack Receiver"
+  targetUrl        String             // e.g. "https://api.client.com/webhooks/paystack"
+  provider         ProviderType
+  environment      MonitorEnvironment @default(STAGING)
+  
+  // AES-256-GCM Encrypted Secret Storage
+  encryptedSecret  String             // Hex ciphertext
+  iv               String             // Initialization vector (12 bytes, hex)
+  authTag          String             // GCM authentication tag (16 bytes, hex)
+
+  status           HealthStatus       @default(HEALTHY)
+  lastScore        Int                @default(100) // 0 - 100 risk score
+  checkIntervalMin Int                @default(1440) // Minutes between scheduled fuzz runs
+  lastRunAt        DateTime?
+  testRuns         TestRun[]
+
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([orgId, status])
+}
+
+model TestRun {
+  id             String         @id @default(cuid())
+  monitorId      String
+  monitor        Monitor        @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+  overallPassed  Boolean
+  compositeScore Int            // 0 - 100
+  totalLatencyMs Int
+  triggeredBy    String         @default("SYSTEM_CRON") // "MANUAL_CLI" | "SYSTEM_CRON" | "CI_GATE"
+  vectorResults  VectorResult[]
+  createdAt      DateTime       @default(now())
+
+  @@index([monitorId, createdAt(sort: Desc)])
+}
+
+model VectorResult {
+  id             String    @id @default(cuid())
+  testRunId      String
+  testRun        TestRun   @relation(fields: [testRunId], references: [id], onDelete: Cascade)
+  vectorCode     String    // e.g. "FORGED_SIGNATURE", "PAYLOAD_TAMPER", "REPLAY_RACE"
+  name           String    // Human-readable title for client report
+  passed         Boolean
+  httpStatus     Int?
+  latencyMs      Int
+  errorDetails   String?   @db.Text
+  remediation    String?   @db.Text // Exact drop-in fix snippet to output in the audit
+
+  @@index([testRunId, passed])
+}
